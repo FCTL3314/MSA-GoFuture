@@ -1,0 +1,128 @@
+@startuml
+!include <C4/C4_Container>
+
+LAYOUT_TOP_DOWN()
+
+skinparam wrapWidth 210
+skinparam maxMessageSize 165
+
+AddElementTag("kafka", $bgColor="#2E7D32", $fontColor="#FFFFFF", $borderColor="#1B5E20", $legendText="Event Streaming / Kafka")
+AddElementTag("flink", $bgColor="#00695C", $fontColor="#FFFFFF", $borderColor="#004D40", $legendText="Real-Time Stream Processing")
+AddElementTag("obs", $bgColor="#6A1B9A", $fontColor="#FFFFFF", $borderColor="#4A148C", $legendText="Мониторинг и Observability")
+AddRelTag("event", $textColor="#1B5E20", $lineColor="#2E7D32", $legendText="Поток событий / команд")
+AddRelTag("dlq", $textColor="#C62828", $lineColor="#C62828", $lineStyle=DashedLine(), $legendText="Retry / DLQ")
+AddRelTag("telemetry", $textColor="#6A1B9A", $lineColor="#7B1FA2", $lineStyle=DottedLine(), $legendText="Метрики / логи / трейсы")
+
+title GoFuture — Диаграмма C2: Event-Driven платформа и мониторинг (в рамках одного региона)
+
+Person(sre, "SRE / Разработчики", "Дашборды SLO, трассировка Saga, разбор алертов и DLQ")
+System_Ext(pagerduty, "PagerDuty / Slack / Sentry", "Эскалация инцидентов, on-call, трекинг исключений")
+
+System_Boundary(region_boundary, "Региональный кластер GoFuture (пример: ap-southeast-1, 3 AZ)") {
+
+    Boundary(producers_consumers, "Доменные микросервисы (Outbox / Inbox + OTel SDK)") {
+        Container(booking, "Booking Service\n(Saga Orchestrator)", "FastAPI / Go", "State machine поездки, Smart Dispatch, Outbox + Inbox")
+        Container(driver_svc, "Driver Service", "FastAPI", "Смены, офферы, статусы, Outbox + Inbox")
+        Container(geo, "Geography Service", "Go", "Приём GPS (acks=1), H3-индекс, Redis Cluster")
+        Container(pricing, "Pricing Service", "Go / Python", "Котировки, surge-кэш (Redis), промо")
+        Container(payments, "Payments Service", "FastAPI", "Hold/Capture/Refund, Ledger, Outbox + Inbox")
+        Container(fraud, "Fraud Service", "FastAPI", "Скоринг, правила, блокировки, Outbox + Inbox")
+        Container(notif, "Notification Service", "FastAPI", "Push/SMS/Email, дедупликация (Inbox)")
+        Container(analytics, "Analytics Sink / OLAP", "ClickHouse + S3", "Оперативные витрины и холодный архив событий")
+    }
+
+    Boundary(cdc_layer, "Надёжная публикация (Zero Dual-Write)") {
+        ContainerDb(service_dbs, "PostgreSQL БД сервисов", "PG 16 (WAL + outbox/inbox)", "Изолированные БД каждого домена (Database-per-Service)")
+        Container(debezium, "Debezium CDC / Kafka Connect", "Kafka Connect Cluster", "Outbox Event Router: читает WAL, публикует Avro-события в Kafka", $tags="kafka")
+    }
+
+    Boundary(eda_core, "Событийная платформа (Apache Kafka, KRaft, RF=3, min.isr=2)") {
+        Container(schema_reg, "Schema Registry", "Avro / CloudEvents 1.0", "Режим BACKWARD_TRANSITIVE, валидация контрактов", $tags="kafka")
+
+        ContainerQueue(t_gps, "<reg>.geo.driver-location.telemetry.v1", "96 парт. | key: driver_id | lz4 | 24h", "Поток GPS до 400k msg/s (глобально)", $tags="kafka")
+        ContainerQueue(t_booking, "<reg>.booking.trip.events.v1", "36 парт. | key: booking_id | zstd | 14d", "BookingCreated, Assigned, Started, Completed, Cancelled", $tags="kafka")
+        ContainerQueue(t_saga_cmd, "<reg>.*.commands.v1", "18-24 парт. | key: booking/driver_id", "FraudCheck, HoldPayment, AssignDriver, Capture, Release", $tags="kafka")
+        ContainerQueue(t_domain, "<reg>.{driver,payments,fraud}.events.v1", "18-24 парт. | key: entity_id", "PaymentHeld, DriverOfferAccepted, FraudCheckPassed и др.", $tags="kafka")
+        ContainerQueue(t_surge, "<reg>.pricing.surge.state.v1", "24 парт. | key: h3_r8 | compact", "Актуальные surge-коэффициенты и smart-wait окна", $tags="kafka")
+        ContainerQueue(t_dlq, "<reg>.*.retry-{5s,30s,5m} & .dlq.v1", "6 парт. | retention 30d", "Non-blocking retry и Dead Letter Queue + Replay UI", $tags="kafka")
+    }
+
+    Boundary(stream_proc, "Потоковая обработка в реальном времени") {
+        Container(flink, "Apache Flink Cluster", "Flink on K8s + RocksDB + S3 checkpoints", "1) Surge Pricing (1m sliding H3)\n2) Smart Driver Rebalancing (2m)\n3) GPS/Trip Fraud CEP\n4) Online ML Features & KPI Sink", $tags="flink")
+    }
+
+    Boundary(observability, "Стек мониторинга и Observability") {
+        Container(otel, "OpenTelemetry Collector", "OTel DaemonSet / Gateway", "Приём OTLP, tail-based sampling (100% errors, 5% ok), обогащение region/tenant", $tags="obs")
+        Container(exporters, "Exporters & Lag Monitor", "Kafka/JMX/PG/Redis Exp + Burrow", "Consumer lag, URP, offline partitions, WAL slot lag, Flink metrics", $tags="obs")
+        ContainerDb(prom, "Prometheus HA + Thanos", "TSDB + Object Storage S3", "RED/USE/SLO/бизнес-метрики, глобальный PromQL, хранение 13 мес.", $tags="obs")
+        ContainerDb(loki, "Grafana Loki", "Fluent Bit -> S3", "JSON-логи с trace_id, saga_id, region (X-Scope-OrgID)", $tags="obs")
+        ContainerDb(tempo, "Grafana Tempo", "S3-backed Tracing", "Распределённые трейсы через HTTP/gRPC и Kafka headers", $tags="obs")
+        Container(grafana, "Grafana", "Unified UI", "Metrics <-> Logs <-> Traces, SLO burn-rate, Saga/Kafka/Flink дашборды", $tags="obs")
+        Container(alertmgr, "Alertmanager + Sloth/Pyrra", "SLO Burn-Rate Alerting", "Дедупликация, маршрутизация по командам, ингибирование", $tags="obs")
+    }
+}
+
+' Outbox -> Debezium -> Kafka
+Rel(booking, service_dbs, "ACID TX + outbox/inbox")
+Rel(driver_svc, service_dbs, "ACID TX + outbox/inbox")
+Rel(payments, service_dbs, "ACID TX + outbox/inbox")
+Rel(fraud, service_dbs, "ACID TX + outbox/inbox")
+Rel(service_dbs, debezium, "Logical replication (WAL)", $tags="event")
+
+Rel(debezium, t_booking, "Booking* события", "Avro", $tags="event")
+Rel(debezium, t_saga_cmd, "Saga commands", "Avro", $tags="event")
+Rel(debezium, t_domain, "Driver/Pay/Fraud events", "Avro", $tags="event")
+Rel(geo, t_gps, "DriverLocationUpdated", "acks=1 / Avro", $tags="event")
+
+' Schema Registry
+Rel(debezium, schema_reg, "Проверка схем")
+Rel(geo, schema_reg, "Схема GPS")
+
+' Consumers
+Rel(t_saga_cmd, driver_svc, "Assign/ReleaseDriver", $tags="event")
+Rel(t_saga_cmd, payments, "Hold/Capture/Release", $tags="event")
+Rel(t_saga_cmd, fraud, "FraudCheckCommand", $tags="event")
+Rel(t_domain, booking, "Ответы Saga", $tags="event")
+Rel(t_booking, notif, "Push/SMS триггеры", $tags="event")
+Rel(t_domain, notif, "Статусы оплат/водителей", $tags="event")
+
+' Flink
+Rel(t_gps, flink, "Поток GPS", $tags="event")
+Rel(t_booking, flink, "Спрос / поездки", $tags="event")
+Rel(t_domain, flink, "Статусы смен", $tags="event")
+Rel(flink, t_surge, "SurgeMultiplierUpdated", $tags="event")
+Rel(flink, t_domain, "GpsSpoofingDetected", $tags="event")
+Rel(flink, analytics, "KPI агрегаты / S3 sink", "Batch/JDBC", $tags="event")
+Rel(t_surge, pricing, "Обновление surge-кэша", $tags="event")
+Rel(t_surge, booking, "Smart-wait окна", $tags="event")
+
+' Retry / DLQ
+Rel(payments, t_dlq, "Failed msg / poison pill", $tags="dlq")
+Rel(notif, t_dlq, "Retry / DLQ", $tags="dlq")
+Rel(driver_svc, t_dlq, "Retry / DLQ", $tags="dlq")
+
+' Observability flows
+Rel(producers_consumers, otel, "OTLP traces/metrics/logs", $tags="telemetry")
+Rel(eda_core, exporters, "JMX / broker / lag", $tags="telemetry")
+Rel(cdc_layer, exporters, "WAL & Debezium metrics", $tags="telemetry")
+Rel(flink, prom, "Flink Prometheus Reporter", $tags="telemetry")
+Rel(exporters, prom, "Scrape", $tags="telemetry")
+Rel(otel, prom, "Remote write metrics", $tags="telemetry")
+Rel(otel, loki, "Push JSON logs", $tags="telemetry")
+Rel(otel, tempo, "Export traces", $tags="telemetry")
+
+Rel(prom, grafana, "PromQL / Thanos")
+Rel(loki, grafana, "LogQL")
+Rel(tempo, grafana, "TraceQL")
+Rel(prom, alertmgr, "Alert rules & SLO burn-rate")
+Rel(alertmgr, pagerduty, "Эскалация on-call")
+Rel(sre, grafana, "Анализ и дебаг")
+Rel(sre, t_dlq, "Replay после фикса", $tags="dlq")
+
+Lay_D(producers_consumers, cdc_layer)
+Lay_D(cdc_layer, eda_core)
+Lay_D(eda_core, stream_proc)
+Lay_R(stream_proc, observability)
+
+SHOW_LEGEND()
+@enduml
