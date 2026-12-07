@@ -1,0 +1,86 @@
+@startuml
+!include <C4/C4_Container>
+
+LAYOUT_LEFT_RIGHT()
+
+skinparam wrapWidth 220
+skinparam maxMessageSize 175
+
+AddElementTag("dr_pair", $bgColor="#00695C", $fontColor="#FFFFFF", $borderColor="#004D40", $legendText="Регион DR / Standby")
+AddElementTag("global", $bgColor="#1565C0", $fontColor="#FFFFFF", $borderColor="#0D47A1", $legendText="Global Control Plane (без PII)")
+AddElementTag("residency", $bgColor="#C62828", $fontColor="#FFFFFF", $borderColor="#7F0000", $legendText="Граница Data Residency (строго внутри страны)")
+AddRelTag("async_repl", $textColor="#1565C0", $lineColor="#1565C0", $lineStyle=DashedLine(), $legendText="Async репликация (RPO <= 5s)")
+AddRelTag("global_sync", $textColor="#2E7D32", $lineColor="#2E7D32", $lineStyle=DottedLine(), $legendText="Только обезличенные метаданные / KPI")
+AddRelTag("blocked", $textColor="#C62828", $lineColor="#C62828", $lineThickness="2", $legendText="Локальная репликация в рамках страны")
+
+title GoFuture — Схема репликации данных между регионами (Data Residency & RPO)
+
+Boundary(cp, "Global Control Plane (us-east-1, без PII)") {
+    ContainerDb(global_meta, "Global Routing & Tenants DB", "PostgreSQL / Global Table", "Справочник регионов, home_region, тарифные шаблоны, антифрод-сигнатуры", $tags="global")
+    ContainerDb(global_olap, "Global Analytics / Artifacts", "S3 CRR + Thanos Query + ML Registry", "Обезличенные KPI-агрегаты, Docker-образы, веса ML-моделей", $tags="global")
+}
+
+Boundary(sea, "Кластер ЮВА (Взаимный Warm-Standby, RTT ~15-20 мс)") {
+    Boundary(sg, "AWS ap-southeast-1 (Сингапур, 3 AZ — Primary SEA)") {
+        ContainerDb(sg_pg, "PostgreSQL Primary (SG)", "Multi-AZ Sync (RPO=0)", "Booking, Driver, Payments (SG/MY/TH/VN/PH) | KMS SG")
+        ContainerQueue(sg_kafka, "Kafka Cluster (SG)", "KRaft RF=3, min.isr=2", "Бизнес-события + MirrorMaker 2")
+        ContainerDb(sg_redis, "Redis Cluster (SG)", "Multi-AZ (NO cross-region!)", "Live GPS (TTL 30s) — НЕ реплицируется")
+    }
+    Boundary(id, "AWS ap-southeast-3 (Джакарта, 3 AZ — Индонезия)") {
+        ContainerDb(id_pg, "PostgreSQL Primary (ID)\n+ Standby (SG)", "Multi-AZ Sync | PDP Law", "Локальные ПДн Индонезии (KMS ID BYOK) + реплика SG")
+        ContainerQueue(id_kafka, "Kafka Cluster (ID)", "KRaft RF=3, min.isr=2", "Бизнес-события ID + MM2 standby SG")
+        ContainerDb(id_redis, "Redis Cluster (ID)", "Multi-AZ (NO cross-region!)", "Live GPS (TTL 30s) — НЕ реплицируется")
+    }
+}
+
+Boundary(latam, "Кластер Южная Америка (LGPD compliance)") {
+    Boundary(br, "AWS sa-east-1 (Сан-Паулу, 3 AZ — Primary LATAM)") {
+        ContainerDb(br_pg, "PostgreSQL Primary (BR)", "Multi-AZ Sync (RPO=0)", "ПДн Бразилии (LGPD) + AR/CL/UY | KMS BR")
+        ContainerQueue(br_kafka, "Kafka Cluster (BR)", "KRaft RF=3, min.isr=2", "Бизнес-события + MirrorMaker 2")
+    }
+    Boundary(br_gcp, "GCP southamerica-east1 (Сан-Паулу — Local DR BR)") {
+        ContainerDb(br_dr_pg, "PostgreSQL Standby (BR PII)", "Внутри Бразилии (LGPD!)", "Шифрованная реплика ПДн граждан Бразилии", $tags="residency")
+    }
+    Boundary(us, "AWS us-east-1 (Сев. Вирджиния — LATAM North + DR)") {
+        ContainerDb(us_pg, "PostgreSQL Primary (CO/PE/EC)\n+ Non-BR DR Standby", "Multi-AZ Sync", "Север LATAM + DR для не-бразильских стран", $tags="dr_pair")
+    }
+}
+
+Boundary(ru_zone, "Изолированный контур РФ/СНГ (152-ФЗ — ПДн НЕ покидают РФ!)") {
+    Boundary(ru, "Yandex Cloud ru-central1 (Москва, 3 AZ)") {
+        ContainerDb(ru_pg, "PostgreSQL Primary (RU)", "3 георазнесённые AZ (RPO=0)", "Все ПДн граждан РФ (KMS RU)", $tags="residency")
+        ContainerQueue(ru_kafka, "Kafka Cluster (RU)", "RF=3, min.isr=2", "Локальные события RU/CIS")
+    }
+    Boundary(ru_dr, "Резервный ЦОД в РФ (Selectel / VK Cloud СПб)") {
+        ContainerDb(ru_dr_pg, "PostgreSQL Warm Standby (RU)", "Строго на территории РФ", "Резервная копия БД + WAL archive (S3 RU)", $tags="residency")
+    }
+}
+
+' SEA mutual replication
+Rel(sg_pg, id_pg, "Async streaming / Aurora Global\n(RPO <= 1-5s, encrypted)", $tags="async_repl")
+Rel(id_pg, sg_pg, "Async encrypted DR standby\n(ID KMS BYOK + SCC)", $tags="async_repl")
+Rel(sg_kafka, id_kafka, "MirrorMaker 2 (только booking/pay, БЕЗ GPS!)", $tags="async_repl")
+
+' LATAM replication
+Rel(br_pg, br_dr_pg, "Async logical repl (BR PII\nостаются в Бразилии!)", $tags="blocked")
+Rel(br_pg, us_pg, "Async DR (AR/CL/UY) + MM2", $tags="async_repl")
+Rel(us_pg, br_pg, "Async DR (CO/PE/EC)", $tags="async_repl")
+
+' RU isolated replication
+Rel(ru_pg, ru_dr_pg, "Async WAL streaming\n(внутри РФ, 152-ФЗ!)", $tags="blocked")
+Rel(ru_kafka, ru_dr_pg, "S3 RU архив событий", $tags="blocked")
+
+' Control Plane (NO PII!)
+Rel(global_meta, sg_pg, "Конфиги / тенанты", $tags="global_sync")
+Rel(global_meta, id_pg, "Конфиги / тенанты", $tags="global_sync")
+Rel(global_meta, br_pg, "Конфиги / тенанты", $tags="global_sync")
+Rel(global_meta, us_pg, "Конфиги / тенанты", $tags="global_sync")
+Rel(global_meta, ru_pg, "Конфиги / тенанты", $tags="global_sync")
+
+Rel(sg_kafka, global_olap, "Агрегаты KPI (без PII)", $tags="global_sync")
+Rel(id_kafka, global_olap, "Агрегаты KPI (без PII)", $tags="global_sync")
+Rel(br_kafka, global_olap, "Агрегаты KPI (без PII)", $tags="global_sync")
+Rel(ru_kafka, global_olap, "Только анонимные KPI", $tags="global_sync")
+
+SHOW_LEGEND()
+@enduml

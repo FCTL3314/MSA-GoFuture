@@ -1,0 +1,75 @@
+@startuml
+!include <C4/C4_Container>
+
+LAYOUT_TOP_DOWN()
+
+skinparam wrapWidth 220
+skinparam maxMessageSize 170
+
+AddElementTag("edge", $bgColor="#C62828", $fontColor="#FFFFFF", $borderColor="#7F0000", $legendText="Global Edge / DNS / Защита")
+AddElementTag("probe", $bgColor="#6A1B9A", $fontColor="#FFFFFF", $borderColor="#4A148C", $legendText="Active Health Checks")
+AddRelTag("fallback", $textColor="#C62828", $lineColor="#C62828", $lineStyle=DashedLine(), $legendText="Client-side / GeoDNS Fallback")
+
+title GoFuture — Схема трёхуровневой геомаршрутизации пользователей
+
+Person(u_sg, "Пользователь (ЮВА)", "Сингапур, MY, TH, VN, PH")
+Person(u_id, "Пользователь (Индонезия)", "Джакарта, Бали (VPN-safe)")
+Person(u_br, "Пользователь (Бразилия / ЮА)", "Сан-Паулу, AR, CL")
+Person(u_co, "Пользователь (Север LATAM)", "Колумбия, Перу, Эквадор")
+Person(u_ru, "Пользователь (РФ / СНГ)", "Москва, СПб, Минск")
+
+Boundary(layer12, "Уровень 1–2: DNS + Anycast Edge") {
+    Container(dns, "Multi-Provider GeoDNS", "Cloudflare DNS + Route 53 (TTL=30s)", "Latency-based + Geoproximity routing + Geofencing (RU/ID)", $tags="edge")
+    Container(anycast, "Anycast Edge PoPs + DDoS/WAF", "Cloudflare / Global Accelerator (300+ PoP)", "Локальный TLS 1.3 handshake, L3-L7 DDoS, WAF, Edge Worker", $tags="edge")
+    Container(hc, "Synthetic Health Checkers", "Внешние пробы каждые 10 с", "Проверка /health/ready (API + PG + Kafka + Redis); fail = 3×10с", $tags="probe")
+}
+
+Boundary(layer3, "Уровень 3: Application Region Pinning (/bootstrap)") {
+    Container(sg_gw, "sg.api.gofuture.com\n(ap-southeast-1)", "Kong / Envoy", "Primary SEA | backup: id.api\nRTT ~15-55 ms")
+    Container(id_gw, "id.api.gofuture.com\n(ap-southeast-3)", "Kong / Envoy", "Primary ID (PDP Law) | backup: sg.api\nRTT ~10-35 ms")
+    Container(br_gw, "br.api.gofuture.com\n(sa-east-1)", "Kong / Envoy", "Primary BR (LGPD) | backup: br-dr\nRTT ~15-65 ms")
+    Container(us_gw, "latam-n.api.gofuture.com\n(us-east-1)", "Kong / Envoy", "Primary CO/PE/EC | backup: br.api\nRTT ~55-75 ms")
+    Container(ru_gw, "ru.api.gofuture.com\n(ru-central1)", "Kong / Envoy", "Primary RU (152-ФЗ) | backup: ru-dr\nRTT ~15-50 ms")
+}
+
+' Users -> DNS & Anycast
+Rel(u_sg, dns, "DNS lookup api.gofuture.com")
+Rel(u_id, dns, "DNS lookup (или GPS header при VPN)")
+Rel(u_br, dns, "DNS lookup")
+Rel(u_co, dns, "DNS lookup")
+Rel(u_ru, dns, "DNS lookup")
+
+Rel(dns, anycast, "BGP Anycast IP (ближайший PoP)")
+
+' Edge -> Regional Gateways
+Rel(anycast, sg_gw, "SEA трафик / X-GF-Trip-Region=sg")
+Rel(anycast, id_gw, "ID трафик / Geofence (even over VPN!)")
+Rel(anycast, br_gw, "BR / AR / CL трафик")
+Rel(anycast, us_gw, "CO / PE / EC (короче по кабелям!)")
+Rel(anycast, ru_gw, "RU / CIS Geofence (152-ФЗ)")
+
+' Fallback paths
+Rel(sg_gw, id_gw, "Failover / backup URL", $tags="fallback")
+Rel(id_gw, sg_gw, "Failover / backup URL", $tags="fallback")
+Rel(us_gw, br_gw, "Failover / backup URL", $tags="fallback")
+
+' Health checks
+Rel(hc, sg_gw, "GET /health/ready")
+Rel(hc, id_gw, "GET /health/ready")
+Rel(hc, br_gw, "GET /health/ready")
+Rel(hc, us_gw, "GET /health/ready")
+Rel(hc, ru_gw, "GET /health/ready")
+Rel(hc, dns, "Вывод упавшего региона (<30с)", $tags="fallback")
+
+note right of anycast
+  **Защита от VPN и роуминга:**
+  1. Клиент шлёт ""GET /bootstrap"" с координатами города.
+  2. Получает прямой regional endpoint + backup endpoint.
+  3. При 3 сетевых ошибках SDK сам переключается на backup
+     (обходит кэш DNS мобильных операторов).
+  4. Турист из SG в BR обслуживается в ""br.api""
+     (поездка всегда локальна!).
+end note
+
+SHOW_LEGEND()
+@enduml
