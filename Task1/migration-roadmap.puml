@@ -1,0 +1,70 @@
+@startgantt
+language ru
+title GoFuture — План поэтапной декомпозиции монолита (12 месяцев)
+
+Project starts 2027-01-01
+projectscale monthly
+
+<style>
+ganttDiagram {
+  task {
+    FontColor #111111
+    FontSize 12
+    FontStyle bold
+  }
+  milestone {
+    FontColor #B71C1C
+    FontSize 12
+    FontStyle bold
+    BackGroundColor #C62828
+    LineColor #7F0000
+  }
+  separator {
+    FontSize 13
+    FontStyle bold
+    BackGroundColor #ECEFF1
+  }
+}
+</style>
+
+-- Фаза 0: Стабилизация и фундамент --
+[API Gateway + PgBouncer + Read Replica] as [p0_gw] starts 2027-01-01 and lasts 25 days
+[p0_gw] is colored in #BBDEFB/#1565C0
+[K8s + Kafka + Observability (100% метрик)] as [p0_k8s] starts 2027-01-01 and lasts 35 days
+[p0_k8s] is colored in #BBDEFB/#1565C0
+[Ускорение CI/CD (30м -> <=15м)] as [p0_ci] starts 2027-01-01 and lasts 30 days
+[p0_ci] is colored in #BBDEFB/#1565C0
+
+-- Волна 1: Быстрые победы (низкий риск) --
+[Notification Service (пилот)] as [w1_notif] starts 2027-01-20 and lasts 38 days
+[w1_notif] is colored in #C8E6C9/#2E7D32
+[Analytics Service (CDC -> ClickHouse)] as [w1_an] starts 2027-01-25 and lasts 34 days
+[w1_an] is colored in #C8E6C9/#2E7D32
+[Веха 2 мес: 200k поездок, -70% инцидентов, MTTR <=1ч] happens at 2027-03-01
+
+-- Волна 2: Hot-path и бизнес-фичи --
+[Geography Service (Go + Redis H3 + карты)] as [w2_geo] starts 2027-03-01 and lasts 68 days
+[w2_geo] is colored in #B2EBF2/#00838F
+[Pricing Service (Flink surge + smart-wait)] as [w2_price] starts 2027-03-20 and lasts 65 days
+[w2_price] is colored in #B2EBF2/#00838F
+[Fraud Service (правила + ML скоринг)] as [w2_fraud] starts 2027-04-05 and lasts 55 days
+[w2_fraud] is colored in #B2EBF2/#00838F
+
+-- Волна 3: Высококритичные домены --
+[Driver Service (профили, смены, офферы)] as [w3_drv] starts 2027-06-01 and lasts 75 days
+[w3_drv] is colored in #FFE0B2/#EF6C00
+[Payments Service (Ledger + локальные PSP)] as [w3_pay] starts 2027-06-20 and lasts 78 days
+[w3_pay] is colored in #FFE0B2/#EF6C00
+
+-- Волна 4: Ядро, Multi-Region и вывод монолита --
+[Booking Service (Saga + smart dispatch)] as [w4_book] starts 2027-09-01 and lasts 75 days
+[w4_book] is colored in #F8BBD0/#AD1457
+[Multi-Region раскатка (SEA + LATAM)] as [w4_mr] starts 2027-09-10 and lasts 88 days
+[w4_mr] is colored in #E1BEE7/#6A1B9A
+[Мультитенантность и Partner Onboarding] as [w4_mt] starts 2027-10-01 and lasts 75 days
+[w4_mt] is colored in #E1BEE7/#6A1B9A
+[Отключение Legacy Django Monolith и ACL] as [w4_dec] starts 2027-11-16 and lasts 42 days
+[w4_dec] is colored in #CFD8DC/#455A64
+[Веха 1 год: 500k поездок, SLA 99.95%/99.99%, TTM <=2 нед.] happens at 2027-12-30
+
+@endgantt
