@@ -1,0 +1,79 @@
+@startuml
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 190
+skinparam BoxPadding 10
+
+title GoFuture — Потоки данных: автоматизированный onboarding партнёра (Temporal Saga)
+
+actor "Представитель\nпартнёра" as Partner
+participant "Partner Portal\n(UI / API)" as Portal
+participant "Tenant Mgmt\nService" as TenantSvc
+participant "KYB API /\nCompliance" as KYB
+participant "Temporal\nOrchestrator" as Temporal
+participant "Sandbox\nEnv" as Sandbox
+participant "GitOps\n(Terraform + ArgoCD)" as GitOps
+participant "Keycloak\n(IAM / SSO)" as IAM
+participant "Vault +\nKMS" as Vault
+participant "API Gateway\n(Kong/Envoy)" as GW
+participant "Grafana / Loki /\nFinOps" as Obs
+queue "Kafka" as Kafka
+
+== Фаза 1. Регистрация и мгновенный Sandbox (< 2 мин) ==
+Partner -> Portal : Заявка: страна, регион, тир (Standard/Business/Enterprise),\nдомен white-label, валюта, юр. данные
+Portal -> TenantSvc : POST /tenants/applications
+TenantSvc -> TenantSvc : TX: status=PENDING_KYB, генерация tenant_id
+TenantSvc -> Temporal : StartWorkflow(ProvisionSandbox, tenant_id)
+Temporal -> Sandbox : Выдать sandbox API keys + mock PSP/Maps
+Sandbox --> Partner : Доступ в sandbox.api.gofuture.com\n(разработка начинается сразу!)
+
+== Фаза 2. KYB и комплаенс-проверка ==
+TenantSvc -> KYB : Автопроверка юрлица, санкций, бенефициаров
+alt Одобрено (авто для Standard / +ручной review для Enterprise)
+    KYB --> TenantSvc : APPROVED (region pinned, compliance profile)
+    TenantSvc -> TenantSvc : status=PROVISIONING
+    TenantSvc ->> Kafka : TenantApproved(tenant_id, tier, region)
+    TenantSvc -> Temporal : StartWorkflow(OnboardTenantSaga)
+else Отклонено
+    KYB --> TenantSvc : REJECTED (reason)
+    TenantSvc --> Partner : Уведомление об отказе + деактивация Sandbox
+end
+
+== Фаза 3. Автоматический провижининг (15-45 мин; Silo — по IaC) ==
+Temporal -> Vault : 1. Создать путь secret/tenants/<id>/* +\nKMS ключ (DEK / BYOK) + загрузка кредов PSP
+Vault --> Temporal : OK (key_arn, secret_ref)
+
+Temporal -> GitOps : 2. Коммит tenants/<reg>/<id>.yaml -> Terraform + ArgoCD\n(Standard: RLS | Business: schema | Enterprise: dedicated DB/ns/Kafka ACL/S3)
+GitOps --> Temporal : OK (db_endpoint, s3_prefix, ClickHouse row policy)
+
+Temporal -> IAM : 3. Создать Organization (или Enterprise Realm),\nSAML/OIDC IdP, RBAC-роли, первого Tenant Admin (force MFA), M2M client
+IAM --> Temporal : OK (org_id, client_id, invite_token)
+
+Temporal -> GW : 4. Зарегистрировать домен taxi.partner.com,\nвыпустить TLS (cert-manager), задать rate limits & квоты
+GW --> Temporal : OK (route_active)
+
+Temporal -> TenantSvc : 5. Загрузить базовые тарифы, брендинг, геозоны,\nвключить feature flags (Unleash)
+TenantSvc --> Temporal : OK
+
+Temporal -> Obs : 6. Создать X-Scope-OrgID в Loki/Tempo,\nGrafana Org + SLO-дашборд + алерты + FinOps тег
+Obs --> Temporal : OK (dashboard_url)
+
+== Фаза 4. Авто-валидация и тест изоляции ==
+Temporal -> GW : 7. Smoke-тест: auth -> quote -> test booking -> cleanup
+Temporal -> GW : 8. **Security test:** попытка чтения чужого booking_id\n(ожидается 403 / 404 — проверка RLS + OPA!)
+
+alt Все проверки пройдены
+    Temporal -> TenantSvc : status = ACTIVE
+    TenantSvc ->> Kafka : TenantActivated(tenant_id, region, tier)
+    TenantSvc --> Partner : Welcome email: prod URL, ссылка активации MFA,\nSSO metadata, дашборд SLA
+else Ошибка на любом шаге или провал теста изоляции!
+    note over Temporal, Obs #FFEBEE : **Автоматическая компенсация (Rollback Saga)**\nЧтобы не оставлять «битых» тенантов
+    Temporal -> Obs : Удалить Grafana Org / alert rules
+    Temporal -> GW : Удалить маршрут и rate limits
+    Temporal -> IAM : Удалить Organization / M2M client
+    Temporal -> GitOps : Revert PR (destroy schema/ns/ACL)
+    Temporal -> Vault : Revoke secrets / schedule key deletion
+    Temporal -> TenantSvc : status = PROVISIONING_FAILED + алерт SRE
+end
+
+@enduml

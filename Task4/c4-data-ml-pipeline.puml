@@ -1,0 +1,118 @@
+@startuml
+!include <C4/C4_Container>
+
+LAYOUT_LEFT_RIGHT()
+
+skinparam wrapWidth 215
+skinparam maxMessageSize 170
+
+AddElementTag("source", $bgColor="#1565C0", $fontColor="#FFFFFF", $borderColor="#0D47A1", $legendText="Источники данных (8 доменов)")
+AddElementTag("ingest", $bgColor="#2E7D32", $fontColor="#FFFFFF", $borderColor="#1B5E20", $legendText="Сбор и потоковая обработка")
+AddElementTag("lake", $bgColor="#00695C", $fontColor="#FFFFFF", $borderColor="#004D40", $legendText="Lakehouse & OLAP (Medallion)")
+AddElementTag("ml", $bgColor="#6A1B9A", $fontColor="#FFFFFF", $borderColor="#4A148C", $legendText="Feature Store & ML Platform")
+AddElementTag("bi", $bgColor="#EF6C00", $fontColor="#FFFFFF", $borderColor="#E65100", $legendText="BI & Потребители")
+AddElementTag("dq", $bgColor="#C62828", $fontColor="#FFFFFF", $borderColor="#7F0000", $legendText="Data Quality & Governance")
+AddRelTag("feedback", $textColor="#6A1B9A", $lineColor="#6A1B9A", $lineStyle=DashedLine(), $legendText="ML Feedback Loop -> прод-сервисы")
+AddRelTag("dq_rel", $textColor="#C62828", $lineColor="#C62828", $lineStyle=DottedLine(), $legendText="Контроль качества / Quarantine / Lineage")
+
+title GoFuture — C4-диаграмма пайплайна данных: Микросервисы -> Data Platform -> ML & BI + Data Quality
+
+System_Ext(ext_data, "Внешние данные", "Погода, праздники, события, курсы FX")
+
+Person(analysts, "Бизнес / Продукт / Партнёры", "Дашборды KPI, отчёты тенантов")
+Person(ds, "Data Scientists / ML Eng", "Эксперименты, фичи, модели")
+Person(steward, "Data Owners / Engineers", "Data Contracts, lineage, разбор quarantine")
+
+System_Boundary(data_platform, "GoFuture Unified Data & ML Platform (Per-Region PII Isolation + Global Anon Gold)") {
+
+    Boundary(src, "1. Источники (без SELECT на OLTP!)") {
+        Container(svc_core, "Booking / Driver / Payments /\nPricing / Fraud / Notification", "6 микросервисов", "Transactional Outbox (Avro события) + PG WAL", $tags="source")
+        Container(svc_geo, "Geography Service", "Go", "GPS-телеметрия (до 400k msg/s) + PostGIS зоны", $tags="source")
+    }
+
+    Boundary(ingestion, "2. Ingestion & Stream Processing") {
+        Container(debezium, "Debezium CDC", "Kafka Connect", "Outbox + справочники/кейсы фрода из WAL", $tags="ingest")
+        ContainerQueue(kafka, "Apache Kafka", "KRaft + Avro", "Доменные события, CDC и телеметрия", $tags="ingest")
+        Container(flink, "Apache Flink", "Streaming Engine", "Дедуп, PII-маскирование, inline DQ, H3-окна, online фичи", $tags="ingest")
+        Container(spark_dbt, "Apache Spark + dbt Core", "Batch / Micro-batch", "Merge/compaction Iceberg, WAP-ветки, SQL Gold-витрины", $tags="ingest")
+    }
+
+    Boundary(storage, "3. Lakehouse (S3 + Iceberg) & OLAP") {
+        ContainerDb(bronze, "Bronze Layer (Raw)", "S3 + Apache Iceberg", "Append-only сырые события + GPS (TTL 90d)", $tags="lake")
+        ContainerDb(silver, "Silver Layer (Cleaned)", "S3 + Apache Iceberg", "Дедуп, валидация, PII отделён (KMS BYOK), UTC/H3", $tags="lake")
+        ContainerDb(gold, "Gold Layer (Curated Marts)", "S3 + Apache Iceberg", "fact_trips, fact_payments, demand/supply, unit econ", $tags="lake")
+        ContainerDb(clickhouse, "ClickHouse Cluster", "OLAP (hot 12 мес.)", "Real-time & Gold витрины (RLS по tenant_id)", $tags="lake")
+    }
+
+    Boundary(ml_plat, "4. Feature Store & MLOps Platform") {
+        ContainerDb(feast_on, "Feast Online Store", "Redis Cluster", "Чтение фич p99 < 10 ms (surge, velocity)", $tags="ml")
+        ContainerDb(feast_off, "Feast Offline Store", "Iceberg point-in-time", "ASOF join без data leakage", $tags="ml")
+        Container(ml_train, "Training & Registry", "Kubeflow + MLflow + Airflow", "Обучение (spot GPU/CPU), трекинг, Staging->Prod", $tags="ml")
+        Container(ml_serve, "Model Serving (3 модели)", "KServe / Triton (ONNX)", "1) Dynamic Surge Pricing\n2) Demand & Rebalancing Forecast\n3) Real-Time Fraud (<=25ms)", $tags="ml")
+    }
+
+    Boundary(bi_layer, "5. BI & Self-Service Analytics") {
+        Container(datalens, "Yandex DataLens / Superset", "BI Dashboards", "GMV, fill rate, H3 heatmaps, FinOps, partner BI", $tags="bi")
+        Container(trino, "Trino SQL Engine", "Ad-hoc Query", "Федеративные запросы к Iceberg (без нагрузки на CH)", $tags="bi")
+    }
+
+    Boundary(dq_layer, "6. Data Quality & Data Governance (Shift-Left)") {
+        Container(schema_reg, "Schema Registry + Contracts", "Avro BACKWARD_TRANSITIVE", "Gate 1: Data Contracts (YAML) в CI/CD", $tags="dq")
+        ContainerQueue(quarantine, "Quarantine / DLQ", "Kafka + Iceberg", "Gate 2: невалидные записи (не ломают пайплайн!)", $tags="dq")
+        Container(soda, "Soda Core + dbt Tests", "WAP Audit Gate", "Gate 3-4: completeness, uniqueness, balance, freshness", $tags="dq")
+        Container(evidently, "Evidently AI", "ML Drift Monitor", "Gate 5: data/concept drift (PSI/KS), авто-алерт", $tags="dq")
+        Container(datahub, "DataHub + OpenLineage", "Catalog & Lineage", "Gate 6: column-level lineage, PII-теги, Data Owners", $tags="dq")
+    }
+}
+
+' Ingestion
+Rel(svc_core, debezium, "PG WAL")
+Rel(debezium, kafka, "Avro events + CDC")
+Rel(svc_geo, kafka, "GPS stream")
+Rel(ext_data, kafka, "Airflow / Connectors")
+
+' Processing & Medallion
+Rel(kafka, bronze, "Iceberg Sink (raw)")
+Rel(kafka, flink, "Stream read")
+Rel(flink, silver, "Cleaned stream")
+Rel(flink, clickhouse, "Real-time KPI (15-30s)")
+Rel(flink, feast_on, "Online фичи (<=5-10s)")
+
+Rel(bronze, spark_dbt, "Batch / micro-batch")
+Rel(spark_dbt, silver, "Dedup + PII mask")
+Rel(silver, spark_dbt, "dbt models (WAP)")
+Rel(spark_dbt, gold, "Atomic publish")
+Rel(gold, clickhouse, "Sync Gold-витрины")
+Rel(gold, feast_off, "Offline фичи")
+Rel(spark_dbt, feast_on, "Batch materialize")
+
+' ML Platform
+Rel(feast_off, ml_train, "Обучающие датасеты")
+Rel(ml_train, ml_serve, "Деплой моделей (Canary/A-B)")
+Rel(feast_on, ml_serve, "Online lookup (<10ms)")
+Rel(ds, ml_train, "Эксперименты")
+
+' Feedback loops -> Prod microservices
+Rel(ml_serve, svc_core, "1) Surge -> Pricing\n2) Smart-wait -> Booking\n3) Risk score -> Fraud", "gRPC / Kafka", $tags="feedback")
+
+' BI
+Rel(clickhouse, datalens, "Sub-second SQL")
+Rel(gold, trino, "SQL over Iceberg")
+Rel(trino, datalens, "Cold ad-hoc data")
+Rel(analysts, datalens, "Отчёты и KPI")
+
+' Data Quality & Governance
+Rel(schema_reg, kafka, "Валидация схем", $tags="dq_rel")
+Rel(flink, quarantine, "Invalid records", $tags="dq_rel")
+Rel(soda, silver, "Audit WAP branch", $tags="dq_rel")
+Rel(soda, gold, "Reconciliation (0% diff)", $tags="dq_rel")
+Rel(soda, quarantine, "Отклонённые батчи", $tags="dq_rel")
+Rel(ml_serve, evidently, "Предсказания и фичи", $tags="dq_rel")
+Rel(spark_dbt, datahub, "OpenLineage metadata", $tags="dq_rel")
+Rel(soda, datahub, "DQ статусы", $tags="dq_rel")
+Rel(ml_train, datahub, "ML lineage", $tags="dq_rel")
+Rel(steward, datahub, "Каталог / аудит / SLA", $tags="dq_rel")
+Rel(steward, quarantine, "Разбор инцидентов", $tags="dq_rel")
+
+SHOW_LEGEND()
+@enduml

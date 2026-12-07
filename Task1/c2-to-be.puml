@@ -1,0 +1,153 @@
+@startuml
+!include <C4/C4_Container>
+
+LAYOUT_TOP_DOWN()
+
+skinparam wrapWidth 220
+skinparam maxMessageSize 180
+
+AddElementTag("legacy", $bgColor="#616161", $fontColor="#FFFFFF", $borderColor="#424242", $legendText="Legacy (выводится в Волне 4)")
+AddElementTag("compat", $bgColor="#E65100", $fontColor="#FFFFFF", $borderColor="#BF360C", $legendText="Механизм обратной совместимости")
+AddElementTag("platform", $bgColor="#1565C0", $fontColor="#FFFFFF", $borderColor="#0D47A1", $legendText="Платформенный сервис")
+AddRelTag("compat_rel", $textColor="#BF360C", $lineColor="#E65100", $lineStyle=DashedLine(), $legendText="Переходный поток (миграция)")
+AddRelTag("async_rel", $textColor="#2E7D32", $lineColor="#2E7D32", $lineStyle=DottedLine(), $legendText="Асинхронные события / CDC")
+
+title GoFuture — Диаграмма контейнеров (C2) To-Be с механизмами обратной совместимости
+
+Person(passenger, "Пассажир", "Заказывает поездки, отслеживает водителя, оплачивает")
+Person(driver, "Водитель", "Выходит на смену, шлёт GPS, принимает заказы")
+Person(corp_user, "Корпоративный клиент", "Управляет поездками сотрудников и счетами")
+Person(admin, "Оператор / Админ", "Поддержка, тарифы, разбор фрода")
+
+System_Ext(ext_psp, "Локальные PSP и банки", "Яндекс Пэй, Adyen/Stripe, GrabPay, Pix, MercadoPago, банковские API")
+System_Ext(ext_maps, "Картографические сервисы", "Яндекс Карты, Google Maps, GrabMaps, OSRM")
+System_Ext(ext_push, "Провайдеры уведомлений", "FCM (Android), APNs (iOS), Huawei Push Kit, SMS/Email")
+
+System_Boundary(gofuture, "GoFuture Platform (Kubernetes, Multi-AZ / Multi-Region)") {
+
+    Boundary(clients, "Клиентские приложения") {
+        Container(mobile_pax, "Passenger App", "iOS / Android / HMS", "v1 (legacy) и v2 API клиенты")
+        Container(mobile_drv, "Driver App", "iOS / Android / HMS", "Офферы, навигация, GPS-трекер")
+        Container(corp_portal, "Corporate Portal", "React / Vue SPA", "Личный кабинет юрлиц")
+        Container(admin_ui, "Admin Panel", "SPA / Backoffice", "Операционное управление")
+    }
+
+    Boundary(edge, "Edge, маршрутизация и обратная совместимость") {
+        Container(api_gw, "API Gateway", "Kong / Envoy", "TLS 1.3, Strangler Fig routing, v1/v2 API, dual-mode auth, rate limiting, canary & shadow traffic", $tags="compat")
+        Container(ws_gw, "WebSocket Gateway", "Go / Envoy", "Live-трекинг поездок и push офферов водителям", $tags="platform")
+        Container(bff, "Mobile & Web BFF", "Python / Go", "Агрегация ответов, трансформация legacy v1 DTO -> v2", $tags="compat")
+        Container(iam, "IAM Service", "Keycloak", "OIDC / OAuth 2.0, SSO, RBAC/ABAC, выпуск JWT", $tags="platform")
+    }
+
+    Boundary(domains, "Целевые доменные микросервисы (Database-per-Service)") {
+        Container(booking, "Booking Service", "Python FastAPI / Go", "Жизненный цикл поездки, Saga-оркестратор, умное перераспределение водителей")
+        ContainerDb(booking_db, "Booking DB", "PostgreSQL + Redis", "Поездки (партиции), Outbox/Inbox, locks")
+
+        Container(driver_svc, "Driver Service", "Python FastAPI", "Профили, авто, смены, документы, рейтинг, офферы")
+        ContainerDb(driver_db, "Driver DB", "PostgreSQL + Redis", "Водители, смены, heartbeat TTL, Outbox")
+
+        Container(geo, "Geography Service", "Go", "Приём GPS (до 400k msg/s), H3-геоиндекс, полигоны, ETA/маршруты (адаптеры карт)")
+        ContainerDb(geo_db, "Geo Storage", "Redis Cluster + PostGIS + ES", "Горячие координаты (TTL 30s), геозоны, адреса")
+
+        Container(pricing, "Pricing Service", "Go / Python", "Тарифы, real-time surge pricing, smart-wait коэффициенты, котировки, промо")
+        ContainerDb(pricing_db, "Pricing DB", "PostgreSQL + Redis", "Тарифы, промо, surge по H3, quote TTL")
+
+        Container(payments, "Payments Service", "Python FastAPI", "Hold/Capture/Refund, double-entry ledger, payouts, адаптеры локальных PSP")
+        ContainerDb(payments_db, "Payments DB", "PostgreSQL + Redis", "Ledger, платежи, токены карт, Outbox, idempotency")
+
+        Container(fraud, "Fraud Service", "Python FastAPI", "Real-time антифрод, детекция GPS-спуфинга, rule engine + ML, кейсы")
+        ContainerDb(fraud_db, "Fraud DB", "PostgreSQL + Redis", "Правила, списки, инциденты, velocity features")
+
+        Container(notif, "Notification Service", "Python FastAPI", "Push/SMS/Email, шаблоны, i18n, дедупликация и anti-spam")
+        ContainerDb(notif_db, "Notification DB", "PostgreSQL + Redis", "Шаблоны, настройки, журнал, dedup")
+
+        Container(analytics, "Analytics Service", "Python + DataLens", "Витрины KPI, корп. отчёты, интеграция с ML/BI")
+        ContainerDb(analytics_db, "OLAP Storage", "ClickHouse + S3", "Витрины KPI и исторический архив")
+    }
+
+    Boundary(streaming, "Событийная шина и потоковая обработка") {
+        ContainerQueue(kafka, "Apache Kafka + Schema Registry", "Kafka (Avro/Protobuf)", "Доменные события (BACKWARD_TRANSITIVE схемы), партиции по регионам", $tags="platform")
+        Container(cdc, "CDC / Outbox Relay", "Debezium / Kafka Connect", "Чтение Outbox-таблиц и синхронизация миграции", $tags="platform")
+        Container(flink, "Stream Processing", "Apache Flink", "Агрегация спроса/предложения по H3, расчёт surge, онлайн-антифрод", $tags="platform")
+    }
+
+    Boundary(transition, "Переходный слой (выводится после Волны 4)") {
+        Container(acl, "ACL / Compatibility Facade", "Python FastAPI", "Трансляция контрактов, int<->UUID маппинг, reverse adapter, dual-auth bridge", $tags="compat")
+        Container(monolith, "Legacy Django Monolith", "Python / Django + Celery", "Немигрированные домены на период волн 1-3 (выключается в мес. 12)", $tags="legacy")
+        ContainerDb(legacy_db, "Legacy DB", "PostgreSQL RDS + RabbitMQ", "Общая БД As-Is (read-replica для backfill, reverse sync на cutover)", $tags="legacy")
+    }
+}
+
+' Users -> Apps
+Rel(passenger, mobile_pax, "Использует")
+Rel(driver, mobile_drv, "Использует")
+Rel(corp_user, corp_portal, "Использует")
+Rel(admin, admin_ui, "Использует")
+
+' Apps -> Edge
+Rel(mobile_pax, api_gw, "REST HTTPS (v1/v2)")
+Rel(mobile_drv, api_gw, "REST HTTPS (v1/v2)")
+Rel(mobile_pax, ws_gw, "WSS live-трекинг")
+Rel(mobile_drv, ws_gw, "WSS GPS / офферы")
+Rel(corp_portal, api_gw, "REST HTTPS")
+Rel(admin_ui, api_gw, "REST HTTPS")
+
+' Edge internal
+Rel(api_gw, iam, "Валидация JWT / JWKS", "OIDC")
+Rel(api_gw, bff, "v1/v2 запросы клиентов", "HTTP/gRPC")
+Rel(api_gw, acl, "Legacy маршруты (Strangler Fig / Canary)", "HTTP", $tags="compat_rel")
+Rel(ws_gw, geo, "Поток GPS-координат", "gRPC stream")
+Rel(ws_gw, booking, "Статусы поездки / офферы", "gRPC")
+
+' BFF -> Domains
+Rel(bff, booking, "Заказы и история", "gRPC/REST")
+Rel(bff, driver_svc, "Профиль и смены", "gRPC/REST")
+Rel(bff, pricing, "Запрос котировки", "gRPC/REST")
+Rel(bff, geo, "Поиск адресов / маршруты", "gRPC/REST")
+Rel(bff, payments, "Способы оплаты / чеки", "gRPC/REST")
+Rel(bff, analytics, "Отчёты и дашборды", "REST")
+Rel(bff, fraud, "Разбор кейсов (Admin)", "REST")
+
+' Critical sync inter-service calls
+Rel(booking, geo, "Кандидаты и ETA", "gRPC (<=150ms)")
+Rel(booking, pricing, "Фиксация quote", "gRPC (<=100ms)")
+Rel(booking, fraud, "Pre-check риска", "gRPC (<=80ms)")
+
+' Domains -> DBs
+Rel(booking, booking_db, "SQL / Redis")
+Rel(driver_svc, driver_db, "SQL / Redis")
+Rel(geo, geo_db, "Redis / SQL / ES")
+Rel(pricing, pricing_db, "SQL / Redis")
+Rel(payments, payments_db, "SQL / Redis")
+Rel(fraud, fraud_db, "SQL / Redis")
+Rel(notif, notif_db, "SQL / Redis")
+Rel(analytics, analytics_db, "SQL / S3 API")
+
+' Async / Kafka / CDC
+Rel(booking, kafka, "Booking* / Saga cmds", "Outbox", $tags="async_rel")
+Rel(driver_svc, kafka, "Driver* события", "Outbox", $tags="async_rel")
+Rel(geo, kafka, "DriverLocationUpdated", "Kafka", $tags="async_rel")
+Rel(pricing, kafka, "Surge/Quote события", "Kafka", $tags="async_rel")
+Rel(payments, kafka, "Payment* события", "Outbox", $tags="async_rel")
+Rel(fraud, kafka, "Fraud* события", "Outbox", $tags="async_rel")
+Rel(kafka, notif, "События для доставки", "Kafka", $tags="async_rel")
+Rel(kafka, analytics, "Поток в витрины", "Kafka", $tags="async_rel")
+Rel(kafka, flink, "Стриминг событий", "Kafka", $tags="async_rel")
+Rel(flink, pricing, "Surge по H3 (окно 1м)", "Kafka", $tags="async_rel")
+Rel(flink, fraud, "Аномалии / спуфинг", "Kafka", $tags="async_rel")
+Rel(cdc, kafka, "CDC & Outbox relay", "Kafka", $tags="async_rel")
+
+' Transition / ACL
+Rel(acl, monolith, "Legacy API / Django auth", "HTTP", $tags="compat_rel")
+Rel(acl, booking, "Адаптированные вызовы", "gRPC", $tags="compat_rel")
+Rel(monolith, legacy_db, "ORM / AMQP", "SQL", $tags="compat_rel")
+Rel(legacy_db, cdc, "Logical replication (backfill & sync)", "WAL", $tags="compat_rel")
+Rel(cdc, legacy_db, "Reverse sync на период cutover", "JDBC", $tags="compat_rel")
+
+' External
+Rel(payments, ext_psp, "Оплаты, возвраты, выплаты", "HTTPS/TLS")
+Rel(geo, ext_maps, "Маршруты, геокодинг, пробки", "HTTPS/TLS")
+Rel(notif, ext_push, "Отправка push / SMS / email", "HTTPS/TLS")
+
+SHOW_LEGEND()
+@enduml

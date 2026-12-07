@@ -1,0 +1,121 @@
+@startuml
+!include <C4/C4_Container>
+
+LAYOUT_TOP_DOWN()
+
+skinparam wrapWidth 210
+skinparam maxMessageSize 165
+
+' КРАСНЫМ выделены ВСЕ новые и изменённые элементы безопасности (по требованию Task 3)
+AddElementTag("sec_new", $bgColor="#C62828", $fontColor="#FFFFFF", $borderColor="#7F0000", $legendText="НОВОЕ / ИЗМЕНЕНО: инструмент защиты")
+AddElementTag("sec_zone", $bgColor="#FFEBEE", $fontColor="#B71C1C", $borderColor="#C62828", $legendText="ИЗМЕНЕНО: усиленный/изолированный контур")
+AddRelTag("sec_rel", $textColor="#B71C1C", $lineColor="#C62828", $lineThickness="2", $legendText="НОВЫЙ / ИЗМЕНЁННЫЙ защищённый поток")
+AddRelTag("sec_audit", $textColor="#B71C1C", $lineColor="#C62828", $lineStyle=DashedLine(), $legendText="Аудит / секреты / mTLS / политики")
+
+title GoFuture — C2: ландшафт систем с инструментами защиты\n<color:#C62828>(все добавленные и изменённые элементы выделены КРАСНЫМ цветом)</color>
+
+Person(users, "Пассажиры / Водители / Корп. клиенты", "iOS, Android, HMS, Corporate Web, Admin")
+System_Ext(ext_psp, "Локальные PSP (PCI DSS)", "Токенизация карт напрямую через SDK + API оплат")
+System_Ext(ext_maps, "Картографические API", "Яндекс / Google / GrabMaps / OSRM")
+System_Ext(ext_push, "Push / SMS провайдеры", "FCM, APNs, Huawei Push Kit")
+System_Ext(ci_cd, "DevSecOps CI/CD", "SAST, DAST, Trivy, SBOM, Cosign image signing", $tags="sec_new")
+
+Boundary(perimeter, "Внешний периметр защиты (Anycast Edge)") {
+    Container(ddos, "DDoS Protection (L3/L4/L7)", "Cloudflare / AWS Shield Adv.", "Anycast scrubbing, BGP-фильтрация объёмных атак", $tags="sec_new")
+    Container(waf, "WAF + Bot Management", "OWASP CRS / Anti-Bot", "SQLi, XSS, SSRF, защита от скрапинга и промо-ботов", $tags="sec_new")
+}
+
+System_Boundary(vpc, "Региональный VPC GoFuture (3 AZ, приватные подсети)") {
+
+    Boundary(dmz, "Public DMZ Subnet") {
+        Container(fw, "Cloud Firewall & NACL", "Stateful L3/L4 Firewall", "Фильтрация портов, geo-blocking, default-deny", $tags="sec_new")
+        Container(api_gw, "API Gateway (Hardened)", "Kong / Envoy", "TLS 1.3, JWT/JWKS validation, rate limit, schema check", $tags="sec_zone")
+        Container(ws_gw, "WebSocket Gateway", "Go / Envoy", "TLS 1.3, connection/message rate limit, JWT auth", $tags="sec_zone")
+    }
+
+    Boundary(app_zone, "Private App Subnet (Zero Trust: K8s NetworkPolicies + Service Mesh)") {
+        Container(mesh, "Service Mesh + Admission Ctrl", "Cilium eBPF / Istio + Kyverno", "Авто-mTLS (SPIFFE, ротация 24ч), запрет неподписанных образов", $tags="sec_new")
+        Container(iam, "IAM Service (SSO / MFA)", "Keycloak + OPA", "OIDC/OAuth 2.0, SAML 2.0, RBAC/ABAC, MFA для админов", $tags="sec_zone")
+
+        Container(booking, "Booking Service", "FastAPI / Go", "Заказы, Saga-оркестратор")
+        Container(driver_svc, "Driver Service", "FastAPI", "Профили, смены, офферы")
+        Container(geo, "Geography Service", "Go", "GPS, H3, маршруты")
+        Container(pricing, "Pricing Service", "Go / Python", "Тарифы, surge, промо")
+        Container(fraud, "Fraud Service", "FastAPI", "Антифрод, правила, ML")
+        Container(notif, "Notification Service", "FastAPI", "Push/SMS/Email")
+        Container(analytics, "Analytics Service", "Python + DataLens", "KPI, обезличенные витрины")
+    }
+
+    Boundary(pci_zone, "Isolated PCI DSS Subnet / Namespace (SAQ-A-EP)") {
+        Container(payments, "Payments Service", "FastAPI (isolated)", "Только card tokens (без raw PAN/CVV), ledger, строгий аудит", $tags="sec_zone")
+        ContainerDb(pay_db, "Payments DB (Encrypted)", "PostgreSQL (AES-256 + BYOK)", "Ledger, платежи, токены карт", $tags="sec_zone")
+    }
+
+    Boundary(data_zone, "Isolated Data Subnet (без доступа из интернета)") {
+        ContainerDb(dbs, "Доменные БД + Redis + ClickHouse", "PG 16 / Redis / CH / S3", "AES-256 at-rest + field-level encryption ПДн", $tags="sec_zone")
+        ContainerQueue(kafka, "Apache Kafka + Flink", "mTLS + SASL ACL", "Шифрование in-transit, ACL по сервису и топику", $tags="sec_zone")
+    }
+
+    Boundary(sec_ops, "Платформа безопасности, секретов и аудита") {
+        Container(vault, "Secrets & Key Mgmt", "HashiCorp Vault + Cloud KMS / HSM", "BYOK региональные ключи, crypto-shredding, dynamic DB creds", $tags="sec_new")
+        Container(siem, "SIEM / SOAR + Runtime IDS", "Falco + Wazuh / WORM Audit", "Контроль syscalls подов, аудит доступа к ПДн, инцидент-реакция", $tags="sec_new")
+        Container(egress, "Egress Proxy / Firewall", "Envoy / NAT + Allowlist", "Контроль всех исходящих запросов (anti-SSRF / anti-exfil)", $tags="sec_new")
+    }
+}
+
+' Card tokenization direct (PCI DSS scope reduction)
+Rel(users, ext_psp, "Прямая токенизация карты (PAN не идёт в GoFuture!)", "TLS 1.3 SDK", $tags="sec_rel")
+
+' Inbound security chain
+Rel(users, ddos, "HTTPS / WSS", "TLS 1.3", $tags="sec_rel")
+Rel(ddos, waf, "Очищенный трафик", "TLS 1.3", $tags="sec_rel")
+Rel(waf, fw, "Проверенный L7 трафик", "TLS 1.3", $tags="sec_rel")
+Rel(fw, api_gw, "Только 443 порт", "TLS 1.3", $tags="sec_rel")
+Rel(fw, ws_gw, "Только 443 порт", "TLS 1.3", $tags="sec_rel")
+
+' Gateway -> Apps
+Rel(api_gw, iam, "JWKS / Introspection / OPA", "mTLS", $tags="sec_rel")
+Rel(api_gw, booking, "mTLS + verified JWT")
+Rel(api_gw, driver_svc, "mTLS + verified JWT")
+Rel(api_gw, pricing, "mTLS + verified JWT")
+Rel(api_gw, geo, "mTLS + verified JWT")
+Rel(api_gw, payments, "mTLS (restricted policy)", $tags="sec_rel")
+Rel(api_gw, analytics, "mTLS + verified JWT")
+Rel(ws_gw, geo, "GPS stream", "mTLS")
+
+' Apps -> Data
+Rel(booking, dbs, "TLS + dynamic creds")
+Rel(driver_svc, dbs, "TLS + field-level enc")
+Rel(geo, dbs, "TLS")
+Rel(pricing, dbs, "TLS")
+Rel(fraud, dbs, "TLS")
+Rel(notif, dbs, "TLS")
+Rel(analytics, dbs, "TLS (pseudonymized)")
+Rel(payments, pay_db, "TLS + KMS BYOK", $tags="sec_rel")
+
+Rel(booking, kafka, "mTLS + ACL", $tags="sec_rel")
+Rel(payments, kafka, "mTLS + ACL (из PCI зоны)", $tags="sec_rel")
+Rel(fraud, kafka, "mTLS + ACL")
+Rel(notif, kafka, "mTLS + ACL")
+
+' Egress proxy
+Rel(payments, egress, "API оплат / возвратов", "mTLS", $tags="sec_rel")
+Rel(geo, egress, "Запросы маршрутов", "mTLS", $tags="sec_rel")
+Rel(notif, egress, "Отправка push/SMS", "mTLS", $tags="sec_rel")
+Rel(egress, ext_psp, "Allowlist TLS 1.3", $tags="sec_rel")
+Rel(egress, ext_maps, "Allowlist TLS 1.3", $tags="sec_rel")
+Rel(egress, ext_push, "Allowlist TLS 1.3", $tags="sec_rel")
+
+' Security platform control
+Rel(ci_cd, mesh, "Подписанные образы + SBOM", "Cosign", $tags="sec_audit")
+Rel(mesh, app_zone, "Сертификаты mTLS + NetPolicy", $tags="sec_audit")
+Rel(vault, app_zone, "Секреты, динамические креды, DEK", "mTLS", $tags="sec_audit")
+Rel(vault, pci_zone, "Изолированные ключи KMS (BYOK)", "HSM", $tags="sec_audit")
+Rel(vault, data_zone, "Ключи шифрования at-rest", $tags="sec_audit")
+Rel(app_zone, siem, "Runtime alerts (Falco) + audit", $tags="sec_audit")
+Rel(pci_zone, siem, "Обязательный PCI audit log", $tags="sec_audit")
+Rel(waf, siem, "WAF / DDoS события", $tags="sec_audit")
+Rel(api_gw, siem, "Access / authz deny logs", $tags="sec_audit")
+
+SHOW_LEGEND()
+@enduml

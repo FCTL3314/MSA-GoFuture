@@ -1,0 +1,119 @@
+@startuml
+!include <C4/C4_Container>
+
+LAYOUT_TOP_DOWN()
+
+skinparam wrapWidth 210
+skinparam maxMessageSize 165
+
+AddElementTag("iam", $bgColor="#C62828", $fontColor="#FFFFFF", $borderColor="#7F0000", $legendText="IAM / SSO / Политики доступа")
+AddElementTag("onboard", $bgColor="#E65100", $fontColor="#FFFFFF", $borderColor="#BF360C", $legendText="Автоматизированный Onboarding")
+AddElementTag("obs", $bgColor="#6A1B9A", $fontColor="#FFFFFF", $borderColor="#4A148C", $legendText="Multi-Tenant Мониторинг & FinOps")
+AddElementTag("silo", $bgColor="#00695C", $fontColor="#FFFFFF", $borderColor="#004D40", $legendText="Изолированный контур (Silo / Enterprise)")
+AddRelTag("prov", $textColor="#BF360C", $lineColor="#E65100", $lineStyle=DashedLine(), $legendText="GitOps / Provisioning поток")
+AddRelTag("tele", $textColor="#6A1B9A", $lineColor="#7B1FA2", $lineStyle=DottedLine(), $legendText="Tenant-isolated телеметрия")
+
+title GoFuture — Диаграмма C2: Мультитенантная платформа, IAM (SSO/RBAC), Onboarding и мониторинг
+
+Person(p_admin, "Администратор / Команда\nпартнёра", "Standard / Business / Enterprise")
+Person(p_users, "Пассажиры и Водители\nпартнёров", "White-label iOS/Android/Web")
+Person(p_dev, "Разработчик партнёра", "Self-service API / Sandbox / Webhooks")
+Person(compliance, "Compliance / KYC", "Одобрение Enterprise-заявок")
+
+System_Ext(corp_idp, "Внешний IdP партнёра", "Azure AD / Okta / Google Workspace\n(SAML 2.0 / OIDC + SCIM 2.0)")
+System_Ext(kyb_ext, "KYB / Санкционные API", "Автопроверка юрлиц")
+
+System_Boundary(mt_platform, "GoFuture Multi-Tenant Platform (региональная ячейка)") {
+
+    Boundary(portals, "Порталы и вход") {
+        Container(partner_portal, "Partner & Developer Portal", "React SPA", "Self-service онбординг, SSO setup, API keys, биллинг, дашборды", $tags="onboard")
+        Container(api_gw, "API Gateway (Tenant-Aware)", "Kong / Envoy", "TLS (white-label домены), JWT/JWKS check, per-tenant rate limit, затирание внешних X-GF-* headers")
+    }
+
+    Boundary(iam_zone, "IAM & Policy Enforcement") {
+        Container(keycloak, "IAM Service (Keycloak HA)", "Organizations + Enterprise Realms", "OIDC / OAuth 2.0, SAML 2.0 SSO, SCIM, MFA, выпуск tenant-scoped JWT + M2M tokens", $tags="iam")
+        Container(opa, "Policy Engine (OPA)", "Open Policy Agent", "RBAC + ABAC политики (tenant_id, city, ticket scope, PII mask)", $tags="iam")
+        Container(vault, "HashiCorp Vault + KMS", "Regional KMS + BYOK", "Изолированные секреты secret/tenants/<id>/*, PSP-креды партнёров", $tags="iam")
+    }
+
+    Boundary(onb_zone, "Автоматизированный контур Onboarding & Config") {
+        Container(tenant_svc, "Tenant Management Service", "Python FastAPI", "Реестр тенантов, тиры, брендинг, тарифные конфиги, Unleash feature flags", $tags="onboard")
+        Container(temporal, "Onboarding Orchestrator", "Temporal Workflow (Saga)", "Идемпотентный провижининг + smoke/isolation тесты + auto-rollback", $tags="onboard")
+        Container(gitops, "GitOps & IaC Engine", "Git + Terraform + ArgoCD", "Автосоздание БД/схем/RLS, K8s ns, Kafka ACL, S3, TLS, дашбордов", $tags="onboard")
+    }
+
+    Boundary(runtime_pool, "Runtime Pool / Bridge (Standard & Business тенанты)") {
+        Container(shared_svcs, "8 доменных микросервисов\n(Shared Compute)", "FastAPI / Go + OPA sidecar", "SET LOCAL app.current_tenant_id из JWT; bulkheads & per-tenant квоты")
+        ContainerDb(pool_db, "PostgreSQL (Pool + Bridge)", "Shared RLS + Separate Schemas", "Standard: FORCE ROW LEVEL SECURITY\nBusiness: schema_tnt_xxx + DB role")
+        ContainerQueue(shared_kafka, "Apache Kafka (Shared)", "gofuturetenantid header", "Региональные топики + Redis prefix tnt:{id}:*")
+    }
+
+    Boundary(runtime_silo, "Runtime Silo (Enterprise / Regulated — напр. Банк)") {
+        Container(silo_svcs, "Выделенный K8s Namespace", "Dedicated pods + NetPolicy", "Физическая изоляция compute (при необходимости — node group)", $tags="silo")
+        ContainerDb(silo_db, "Dedicated PostgreSQL + Redis", "Свой инстанс + KMS BYOK", "Отдельные бэкапы, ключ шифрования партнёра", $tags="silo")
+        ContainerQueue(silo_kafka, "Dedicated Kafka Topics + ACL", "<reg>.<tenant>.*.v1", "Отдельный S3 бакет + Kafka client quotas", $tags="silo")
+    }
+
+    Boundary(sandbox, "Sandbox-окружение") {
+        Container(sbx_env, "sandbox.api.gofuture.com", "Mock PSP / Maps / Drivers", "Мгновенный доступ разработчикам партнёра во время KYB", $tags="onboard")
+    }
+
+    Boundary(mt_obs, "Мультитенантный мониторинг, аудит и FinOps") {
+        Container(otel, "OTel Collector", "Tenant Router", "Маршрутизация по tenant_id, PII scrubbing, защита от кардинальности", $tags="obs")
+        ContainerDb(prom_ch, "Prometheus + Thanos &\nClickHouse Metering", "Low-card TSDB + High-card OLAP", "Prom: tenant_tier + top-N counters\nCH: точные p95/p99 и usage по 5000+ тенантам", $tags="obs")
+        ContainerDb(loki_tempo, "Loki + Tempo\n(Multi-Tenant)", "X-Scope-OrgID: <tenant_id>", "Строгая изоляция логов и трейсов между партнёрами", $tags="obs")
+        Container(grafana, "Grafana (Per-Tenant Orgs)\n+ Alertmanager + Kubecost", "SLO / Noisy Neighbor / FinOps", "Изолированные дашборды, алерты cross-tenant (P0), chargeback", $tags="obs")
+    }
+}
+
+' Users & SSO
+Rel(p_admin, partner_portal, "HTTPS")
+Rel(p_dev, partner_portal, "API keys / docs")
+Rel(p_dev, sbx_env, "Тестирование API", "HTTPS")
+Rel(p_users, api_gw, "White-label запросы", "TLS 1.3")
+Rel(p_admin, keycloak, "SSO логин + MFA")
+Rel(keycloak, corp_idp, "SAML 2.0 / OIDC + SCIM 2.0", "TLS 1.3")
+
+' Gateway -> IAM & Runtime
+Rel(partner_portal, api_gw, "REST HTTPS")
+Rel(api_gw, keycloak, "JWKS / Token introspection")
+Rel(api_gw, opa, "Проверка RBAC/ABAC")
+Rel(api_gw, tenant_svc, "Lookup routing & config")
+Rel(api_gw, shared_svcs, "Pool/Bridge (mTLS + X-GF-Tenant-ID)")
+Rel(api_gw, silo_svcs, "Enterprise (mTLS + dedicated route)")
+
+' Runtime -> Data & Secrets
+Rel(shared_svcs, pool_db, "RLS / schema role")
+Rel(shared_svcs, shared_kafka, "Events (tenant header)")
+Rel(shared_svcs, vault, "Секреты тенанта")
+Rel(shared_svcs, opa, "ABAC check")
+
+Rel(silo_svcs, silo_db, "BYOK encrypted")
+Rel(silo_svcs, silo_kafka, "Dedicated ACL")
+Rel(silo_svcs, vault, "BYOK KMS ключ")
+
+' Onboarding & Provisioning
+Rel(tenant_svc, kyb_ext, "Автопроверка юрлица")
+Rel(compliance, partner_portal, "Одобрение Enterprise")
+Rel(tenant_svc, temporal, "Start OnboardingSaga", $tags="prov")
+Rel(temporal, sbx_env, "1. Мгновенный Sandbox", $tags="prov")
+Rel(temporal, gitops, "2. PR -> Terraform / ArgoCD", $tags="prov")
+Rel(gitops, pool_db, "RLS / schema", $tags="prov")
+Rel(gitops, silo_db, "Dedicated DB / ns", $tags="prov")
+Rel(temporal, keycloak, "3. Org / Realm + SSO + Admin", $tags="prov")
+Rel(temporal, vault, "4. KMS / PSP secrets", $tags="prov")
+Rel(temporal, api_gw, "5. Domain + TLS + rate limit", $tags="prov")
+Rel(temporal, grafana, "6. Org + SLO dashboard", $tags="prov")
+
+' Multi-tenant Observability
+Rel(api_gw, otel, "Access / 429 / authz deny", $tags="tele")
+Rel(shared_svcs, otel, "Metrics / logs / traces", $tags="tele")
+Rel(silo_svcs, otel, "Metrics / logs / traces", $tags="tele")
+Rel(otel, prom_ch, "Low-card Prom + CH metering", $tags="tele")
+Rel(otel, loki_tempo, "X-Scope-OrgID=<tenant_id>", $tags="tele")
+Rel(prom_ch, grafana, "PromQL / SQL / FinOps")
+Rel(loki_tempo, grafana, "Isolated LogQL / TraceQL")
+Rel(grafana, partner_portal, "Embedded tenant SLO (только свои!)")
+
+SHOW_LEGEND()
+@enduml

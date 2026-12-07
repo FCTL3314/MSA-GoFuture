@@ -1,0 +1,107 @@
+@startuml
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 190
+skinparam BoxPadding 12
+
+title GoFuture — Booking Saga (Orchestration): успешный сценарий и компенсации
+
+actor "Пассажир" as Pax
+participant "API Gateway\n/ BFF" as GW
+participant "Booking Service\n(Saga Orchestrator)" as Booking
+participant "Pricing\nService" as Pricing
+participant "Geography\nService" as Geo
+queue "Kafka\n(Outbox / CDC)" as Kafka
+participant "Fraud\nService" as Fraud
+participant "Payments\nService" as Pay
+participant "Driver\nService" as Driver
+participant "Notification\nService" as Notif
+
+== 1. Создание заказа и фиксация котировки ==
+Pax -> GW : POST /api/v2/bookings\n(Idempotency-Key, quote_id, pickup/dropoff)
+GW -> Booking : CreateBooking(cmd)
+Booking -> Pricing : gRPC LockQuote(quote_id, TTL=180s)
+Pricing --> Booking : PriceQuoteLocked (amount, surge, smart_wait=10s)
+Booking -> Booking : TX: INSERT booking(PENDING)\n+ saga_state(FRAUD_CHECK)\n+ outbox(BookingCreated, FraudCheckCommand)
+Booking --> GW : 202 Accepted (booking_id, status=PENDING)
+GW --> Pax : Экран «Проверяем и подбираем водителя»
+
+Booking ->> Kafka : BookingCreated +\nFraudCheckCommand
+
+== 2. Проверка антифрода ==
+Kafka ->> Fraud : FraudCheckCommand
+Fraud -> Fraud : Inbox check + правила + ML скоринг
+alt Успешно: антифрод пройден
+    Fraud ->> Kafka : FraudCheckPassed (risk_score)
+    Kafka ->> Booking : FraudCheckPassed
+    Booking -> Booking : TX: saga_state = PAYMENT_HOLD\n+ outbox(HoldPaymentCommand)
+    Booking ->> Kafka : HoldPaymentCommand
+else Отказ: высокий риск фрода
+    Fraud ->> Kafka : FraudCheckRejected (rule_ids)
+    Kafka ->> Booking : FraudCheckRejected
+    Booking -> Booking : TX: booking=FAILED (FRAUD_BLOCKED)
+    Booking ->> Kafka : BookingFailed
+    Kafka ->> Notif : BookingFailed -> Push пассажиру
+    note right of Booking : Компенсаций в других сервисах нет
+end
+
+== 3. Предавторизация оплаты (Hold, для безнала) ==
+Kafka ->> Pay : HoldPaymentCommand
+Pay -> Pay : Inbox check + PSP Pre-Auth\n(idempotency_key)
+alt Успешно: средства заморожены
+    Pay ->> Kafka : PaymentHeld (payment_id, psp_ref)
+    Kafka ->> Booking : PaymentHeld
+    Booking -> Booking : TX: saga_state = MATCHING
+else Отказ / Timeout 10s: недостаточно средств или ошибка PSP
+    Pay ->> Kafka : PaymentHoldFailed (error_code)
+    Kafka ->> Booking : PaymentHoldFailed
+    Booking -> Booking : TX: booking=FAILED (PAYMENT_DECLINED)
+    Booking ->> Kafka : BookingFailed
+    Kafka ->> Notif : Push «Смените способ оплаты»
+end
+
+== 4. Smart Dispatch («умное» перераспределение водителей) ==
+Booking -> Booking : Окно ожидания 5-12 с (batching,\nизбегаем перегруженных «горячих зон»)
+Booking -> Geo : gRPC FindCandidates(pickup_h3, smart_mode=true)
+Geo --> Booking : Список кандидатов (водитель + ETA + баланс зон)
+Booking ->> Kafka : AssignDriverCommand (driver_id, offer_ttl=15s)
+Kafka ->> Driver : AssignDriverCommand -> Push оффер водителю
+
+alt Успешно: водитель принял заказ
+    Driver ->> Kafka : DriverOfferAccepted
+    Kafka ->> Booking : DriverOfferAccepted
+    Booking -> Booking : TX: booking=DRIVER_ASSIGNED
+    Booking ->> Kafka : BookingDriverAssigned
+    Kafka ->> Notif : Push пассажиру (авто, ETA)
+else Отказ / Timeout 15s: водитель отклонил -> retry до 5 кандидатов
+    Driver ->> Kafka : DriverOfferRejected (TIMEOUT/DECLINED)
+    Kafka ->> Booking : Нет доступных водителей (> 90s)
+    Booking -> Booking : TX: booking=CANCELLED (NO_DRIVER)\n+ saga_state=COMPENSATING
+    Booking ->> Kafka : **ReleasePaymentHoldCommand** (компенсация!)
+    Kafka ->> Pay : Разморозка холда в PSP
+    Pay ->> Kafka : PaymentHoldReleased
+    Booking ->> Kafka : BookingCancelled
+    Kafka ->> Notif : Push «Свободных машин не найдено, холд снят»
+end
+
+== 5. Выполнение поездки (Pivot Transaction) ==
+note over Booking, Driver : Точка невозврата: BookingStarted (поездку нельзя физически откатить)
+Driver ->> Kafka : BookingStarted -> BookingCompleted (факт. маршрут/время)
+Kafka ->> Booking : BookingCompleted
+Booking -> Booking : TX: booking=COMPLETED\n+ saga_state=PAYMENT_CAPTURE\n+ outbox(CapturePaymentCommand)
+Booking ->> Kafka : CapturePaymentCommand (final_amount)
+
+== 6. Финальное списание (Capture) ==
+Kafka ->> Pay : CapturePaymentCommand
+alt Успешно: списание выполнено
+    Pay -> Pay : Double-entry ledger + PSP Capture
+    Pay ->> Kafka : PaymentCaptured (receipt_url)
+    Kafka ->> Booking : saga_state = COMPLETED
+    Kafka ->> Notif : Push + чек пассажиру
+    Kafka ->> Driver : Начисление заработка водителю
+else Ошибка списания после поездки: Forward Recovery
+    Pay ->> Kafka : Retry topics (5s -> 30s -> 5m)
+    note right of Pay : При исчерпании попыток:\nbooking -> PAYMENT_ARREARS (долг),\nбез отмены выполненной поездки
+end
+
+@enduml

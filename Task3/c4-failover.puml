@@ -1,0 +1,76 @@
+@startuml
+!include <C4/C4_Container>
+
+LAYOUT_TOP_DOWN()
+
+skinparam wrapWidth 220
+skinparam maxMessageSize 175
+
+AddElementTag("failed", $bgColor="#C62828", $fontColor="#FFFFFF", $borderColor="#7F0000", $legendText="Точка отказа (SPOF / авария)")
+AddElementTag("failover_ctrl", $bgColor="#E65100", $fontColor="#FFFFFF", $borderColor="#BF360C", $legendText="Механизм детекции и переключения")
+AddElementTag("active_dr", $bgColor="#2E7D32", $fontColor="#FFFFFF", $borderColor="#1B5E20", $legendText="DR-регион (принимает нагрузку)")
+AddRelTag("broken", $textColor="#C62828", $lineColor="#C62828", $lineStyle=DottedLine(), $legendText="Недоступный маршрут / fencing")
+AddRelTag("reroute", $textColor="#C62828", $lineColor="#C62828", $lineThickness="2", $legendText="Аварийный маршрут failover (RTO <= 5m)")
+
+title GoFuture — C4-диаграмма аварийного переключения (Failover)\n(пример: полный отказ региона ap-southeast-1 Сингапур -> ap-southeast-3 Джакарта)
+
+Person(client, "Мобильное приложение\n(iOS / Android / HMS)", "Кэшированный JWKS + client-side circuit breaker (backup endpoint)")
+Person(sre, "On-Call SRE", "1-click подтверждение failover (защита от split-brain)")
+
+Boundary(control, "Контур детекции и управления переключением") {
+    Container(probes, "Multi-Region Health Probes", "3+ внешних локации", "Шаг 1 (0-30s): 3 fail подряд на /health/ready", $tags="failover_ctrl")
+    Container(orchestrator, "Failover Controller / Runbook", "Route 53 ARC / Terraform / Alertmanager", "Шаг 2 (30-60s): Fencing token -> Promote DB -> Shift DNS", $tags="failover_ctrl")
+    Container(edge_dns, "GeoDNS + Anycast Edge", "Cloudflare + Route 53 (TTL=30s)", "Шаг 5 (2-4m): Переключение 0% -> 25% -> 100%", $tags="failover_ctrl")
+}
+
+System_Boundary(reg_sg, "Primary Region: ap-southeast-1 (Сингапур) — АВАРИЯ") {
+    Container(sg_gw, "API / WS Gateway (SG)", "Kong / Envoy", "Точка отказа #1: Region / Edge timeout", $tags="failed")
+    Container(sg_apps, "EKS Microservices (SG)", "3 AZ (AZ-a / b / c)", "При сбое 1 AZ — локальный auto-heal (<60s).\nПри сбое всех AZ — regional failover.", $tags="failed")
+    ContainerDb(sg_db, "PostgreSQL Primary (SG)", "Aurora / Patroni", "Точка отказа #2: FENCED (read-only!)\nЗащита от split-brain", $tags="failed")
+    ContainerQueue(sg_kafka, "Kafka Cluster (SG)", "KRaft RF=3", "Точка отказа #3: Недоступен", $tags="failed")
+}
+
+System_Boundary(reg_id, "DR Region: ap-southeast-3 (Джакарта) — WARM STANDBY -> ACTIVE") {
+    Container(id_gw, "API / WS Gateway (ID)", "Kong / Envoy", "Принимает трафик ID + SG (fallback JWT check по JWKS)", $tags="active_dr")
+    Container(id_apps, "EKS Microservices (ID)", "Warm Standby 40% -> Auto-Scale 100%", "Шаг 4 (1-3m): Karpenter / HPA масштабирует поды", $tags="active_dr")
+    ContainerDb(id_db, "PostgreSQL (SG Standby -> NEW PRIMARY)", "Promote (RPO <= 5s)", "Шаг 3 (1-2m): Promote read-replica -> Read/Write", $tags="active_dr")
+    ContainerQueue(id_kafka, "Kafka Cluster (ID)", "KRaft + MM2 offsets", "Переключение консьюмеров по синк. оффсетам", $tags="active_dr")
+    ContainerDb(id_redis, "Redis Cluster (ID)", "Самовосстановление", "Шаг 6 (4-5m): Новые GPS-пакеты наполняют кэш за 8-15с", $tags="active_dr")
+    Container(id_egress, "Egress Proxy (Fallback PSP/Maps)", "Circuit Breaker", "Точка отказа #4: Adyen<->Stripe, Maps<->OSRM", $tags="active_dr")
+}
+
+System_Ext(psp, "Внешние PSP (Webhooks)", "Reconciliation in-flight холдов после failover")
+
+' Normal broken paths
+Rel(client, edge_dns, "api.gofuture.com")
+Rel(edge_dns, sg_gw, "X Остановлено (unhealthy)", $tags="broken")
+Rel(sg_gw, sg_apps, "X", $tags="broken")
+Rel(sg_apps, sg_db, "X Fenced", $tags="broken")
+
+' Detection & Orchestration
+Rel(probes, sg_gw, "1. Timeout x3 (30s)", $tags="broken")
+Rel(probes, orchestrator, "Alert: REGION_DOWN", $tags="reroute")
+Rel(sre, orchestrator, "2. Confirm (1-click / auto gate)", $tags="reroute")
+Rel(orchestrator, sg_db, "Fencing (lock writes / revoke lease)", $tags="broken")
+Rel(orchestrator, id_db, "3. Promote Standby -> Primary", $tags="reroute")
+Rel(orchestrator, id_apps, "4. Trigger Scale-Out", $tags="reroute")
+Rel(orchestrator, edge_dns, "5. Update DNS weight -> 100% ID", $tags="reroute")
+
+' Rerouted traffic
+Rel(edge_dns, id_gw, "Перенаправленный трафик", "TLS 1.3", $tags="reroute")
+Rel(client, id_gw, "Direct SDK fallback на backup URL\n(если провайдер кэширует DNS)", $tags="reroute")
+
+' Inside DR
+Rel(id_gw, id_apps, "mTLS + локальный JWKS")
+Rel(id_apps, id_db, "Read/Write (New Primary)")
+Rel(id_apps, id_kafka, "Новые события Saga")
+Rel(id_apps, id_redis, "6. Свежий GPS поток (4s)")
+Rel(id_apps, id_egress, "Платежи / карты")
+Rel(psp, id_gw, "Webhook reconciliation in-flight оплат", $tags="reroute")
+
+' Pre-failure async repl
+Rel(sg_db, id_db, "До аварии: async WAL (RPO <= 5s)", $tags="broken")
+Rel(sg_kafka, id_kafka, "До аварии: MirrorMaker 2", $tags="broken")
+
+SHOW_LEGEND()
+@enduml
